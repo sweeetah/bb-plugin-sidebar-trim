@@ -32,6 +32,26 @@ Both desktop and phone use the same mechanism: BB's native list plus a CSS
 Keeping the native list means project grouping, nested threads, hover actions
 and drag-reorder stay BB's on every surface.
 
+### Surviving BB's re-renders
+
+Trim puts its own buttons inside DOM that BB owns, so it assumes BB can throw
+them away at any moment and never anchors anything to a host element:
+
+- **The click listener lives on `document`, in the capture phase.** It used to
+  live on the sidebar root — a node BB replaces (it does so when it swaps the
+  desktop panel for the mobile drawer, and since 0.43.4 the thread list is a
+  lazily-loaded plugin, so that subtree is remounted in more situations). The
+  chevrons were re-injected into the new element while the listener stayed on
+  the old, detached one: buttons present, correctly labelled, and dead. Capture
+  phase also means BB never sees the click, so the section does not collapse or
+  start a rename underneath it.
+- **The chevrons are re-checked, not assumed.** A render-time integrity pass
+  compares the live button count against the number of expandable groups and
+  re-injects on a mismatch, and the same check runs (throttled) when the
+  pointer enters the sidebar, so a quiet page still heals before the user can
+  reach for a button. One attribute `querySelectorAll` — no MutationObserver
+  over the virtualized list, no polling.
+
 Leave **Settings → Appearance → Sidebar thread list** on **Built-in** — Trim
 works as an overlay and does not replace the list.
 

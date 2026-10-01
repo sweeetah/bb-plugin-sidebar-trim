@@ -16,6 +16,12 @@ import type { TrimDecision } from "./trim";
  */
 const STATIC_STYLE_ID = "bb-plugin-sidebar-trim-style";
 const ROWS_STYLE_ID = "bb-plugin-sidebar-trim-rows";
+const PREVIEW_EVENT = "bb-sidebar-trim:preview";
+type PreviewRow = { title: string; depth: number };
+type PreviewWindow = Window & {
+  __bbSidebarTrimPreviewRows?: Record<string, PreviewRow>;
+};
+let lastPreviewKey = "";
 /**
  * A third tag, for the same reason there is a second one — and then one more.
  *
@@ -301,19 +307,17 @@ function nextStaggerIndex(
  * same clock as its `max-height`, and the reveal declares the transition
  * without a value so BB's number returns by itself.
  *
- * Note on the selector shape: `:has()` may not be nested inside `:has()` — it
- * is a parse error, not a silent miss — so these reach for the anchor directly
- * instead of wrapping the row selector. BB renders `a[data-sidebar-thread-id]`
- * as a direct child of the row (checked: 161/161 anchors on screen), which is
- * what makes the flat form possible.
+ * BB 0.43.4 renders each list entry in a `data-sidebar-windowed-item` wrapper.
+ * A leaf row is its direct child; a parent row has one `relative space-y-0.5`
+ * container between them. The link itself is inside a span within the row.
+ * Keep every selector flat: CSS does not allow a :has() inside another :has().
  */
 /**
  * ---------------------------------------------------------------------------
- * The "Threads" section is windowed; the projects are not (measured, 0.43.3)
+ * Windowed placeholders (Threads in 0.43.3; project lists too in 0.43.4)
  * ---------------------------------------------------------------------------
- * Every project list renders its rows outright. The personal "Threads" section
- * does not: BB wraps each top-level thread — and each reply under an expanded
- * parent — in a placeholder
+ * BB 0.43.4 wraps top-level threads in all lists — and replies under an
+ * expanded parent — in a placeholder
  *
  *   <div data-sidebar-windowed-item
  *        data-sidebar-windowed-nav="thr_xxxxxxxxxx:proj_personal">
@@ -323,16 +327,15 @@ function nextStaggerIndex(
  * real row and 122 were empty boxes carrying an explicit height (28px at the
  * top level, 30px for a reply) so the scrollbar stays honest.
  *
- * That explicit height is the entire bug at the tail of a collapsed Threads
- * list. The plugin hides a *row*, but before materialisation there is no row —
- * only the placeholder, still reserving its 28px. 87 hidden-but-unmaterialised
- * placeholders were measured below the visible block: ~2.6k px of blank
- * sidebar that shrinks, a few rows at a time, as you scroll into it, which is
- * what makes the end of the list jump around under the cursor. The same
- * reservation kept a 184px indent hairline hanging beside six collapsed
- * replies whose rows had never been built.
+ * A hidden row may not have been materialized yet; its placeholder still
+ * reserves the estimated height unless the placeholder itself is hidden.
+ * On desktop, collapsing that placeholder to height 0 used to leave many
+ * zero-height boxes at the same scroll position. Since 0.43.4 virtualizes
+ * project lists too, those boxes can all enter the observer's loading band
+ * together and delay visible rows. `display:none` removes their boxes and
+ * keeps hidden entries out of the observer until a group is expanded.
  *
- * The placeholder is reachable *without* materialisation, which is the whole
+ * The placeholder is reachable *without* materialization, which is the whole
  * point: `data-sidebar-windowed-nav` is `"<threadId>:<projectId>"`, so a
  * prefix match on `"<threadId>:"` is exact (a thread id cannot contain a
  * colon) and needs no `:has()`. Note the attribute is dropped once BB swaps a
@@ -360,8 +363,7 @@ function windowedPlaceholderRule(hiddenIds: readonly string[]): string {
   // adding a third would have taken it from 452 lines to 622 for no benefit,
   // since every placeholder wants the identical declaration block.
   return (
-    `${selector}{height:0;min-height:0;max-height:0;` +
-    `margin-block-end:0;overflow:hidden;opacity:0;pointer-events:none}`
+    `${selector}{display:none!important}`
   );
 }
 
@@ -369,13 +371,17 @@ function wrapperSelectors(escapedId: string): {
   own: string;
   ownAndPrevious: string;
 } {
-  const path = `* > ${HOVER_ROW} > [data-sidebar-thread-id="${escapedId}"]`;
-  // `:not([class*="space-y"])` is a guard, not decoration: if BB ever drops the
-  // intermediate wrapper this selector would otherwise land on the list
-  // container itself, and zeroing a *spacing* container's own margin would
-  // collapse the 16px BB puts between sidebar sections.
-  const own = `div:not([class*="space-y"]):has(> ${path})`;
-  return { own, ownAndPrevious: `${own},div:has(+ div > ${path})` };
+  const anchor = `[data-sidebar-thread-id="${escapedId}"]`;
+  const paths = [
+    `> ${HOVER_ROW} ${anchor}`,
+    `> .relative.space-y-0\\.5 > ${HOVER_ROW} ${anchor}`,
+  ];
+  const item = "[data-sidebar-windowed-item]";
+  const own = paths.map((path) => `${item}:has(${path})`).join(",");
+  const previous = paths
+    .map((path) => `${item}:has(+ ${item} ${path})`)
+    .join(",");
+  return { own, ownAndPrevious: `${own},${previous}` };
 }
 
 /**
@@ -523,7 +529,7 @@ function buildCompactRowRules(
     const visible = [...managedIds].filter((id) => !hiddenIds.has(id));
     if (visible.length > 0) {
       const revealSelector = visible
-        .map((id) => `${HOVER_ROW}:has(> [data-sidebar-thread-id="${CSS.escape(id)}"])`)
+        .map((id) => `${HOVER_ROW}:has([data-sidebar-thread-id="${CSS.escape(id)}"])`)
         .join(",");
       parts.push(
         `${revealSelector}{overflow:hidden;` +
@@ -549,20 +555,16 @@ function buildCompactRowRules(
   if (hidden.length === 0) return parts.join("\n");
 
   const rowSelector = hidden
-    .map((id) => `${HOVER_ROW}:has(> [data-sidebar-thread-id="${CSS.escape(id)}"])`)
+    .map((id) => `${HOVER_ROW}:has([data-sidebar-thread-id="${CSS.escape(id)}"])`)
     .join(",");
-  // The wrapper carries BB's `space-y-*` rhythm; without this a collapsed row
-  // still leaves its margin behind. Same `:not([class*="space-y"])` guard as
-  // the desktop path — see wrapperSelectors. Deliberately no transition here
+  // The windowed item carries BB's `space-y-*` rhythm; without this a
+  // collapsed row still leaves its margin behind. Deliberately no transition here
   // even though the rest of this function now animates: the value in play is
   // BB's 1-2px row-rhythm margin, which reads identically snapped or eased,
   // and giving it a reveal-side rule would need the same managed-id walk
   // this function avoids above, to save a difference nobody can see.
   const wrapperSelector = hidden
-    .map(
-      (id) =>
-        `div:not([class*="space-y"]):has(> * > ${HOVER_ROW} > [data-sidebar-thread-id="${CSS.escape(id)}"])`,
-    )
+    .map((id) => wrapperSelectors(CSS.escape(id)).ownAndPrevious)
     .join(",");
   const placeholderSelector = hidden
     .map((id) => `[${WINDOWED_NAV_ATTR}^="${cssString(id)}:"]`)
@@ -686,7 +688,7 @@ function buildCompactRowRules(
 function buildRowEntranceRule(enteringIds: readonly string[]): string {
   const selector = enteringIds
     .map(
-      (id) => `${HOVER_ROW}:has(> [data-sidebar-thread-id="${CSS.escape(id)}"])`,
+      (id) => `${HOVER_ROW}:has([data-sidebar-thread-id="${CSS.escape(id)}"])`,
     )
     .join(",");
   // `backwards` fill only. `forwards` would hold the implicit end value after
@@ -951,6 +953,42 @@ export function applyHideStylesheet(
     : buildRowRules(managedIds, hiddenIds, compact);
 }
 
+/** Plain labels for unmounted mobile rows; the host still owns real rows. */
+export function publishMobilePreviewRows(
+  threads: readonly PluginSidebarThread[],
+  visibleIds: ReadonlySet<string>,
+  compact: boolean,
+): void {
+  const rows: Record<string, PreviewRow> = Object.create(null);
+  if (compact) {
+    const byId = new Map(threads.map((thread) => [thread.id, thread]));
+    let added = 0;
+    for (const thread of threads) {
+      if (!visibleIds.has(thread.id) || thread.isArchived) continue;
+      if (added >= 1000) break;
+      let depth = 0;
+      let parentId = thread.parentThreadId;
+      while (parentId && depth < 3) {
+        depth += 1;
+        parentId = byId.get(parentId)?.parentThreadId ?? null;
+      }
+      rows[thread.id] = {
+        title:
+          thread.title?.trim() ||
+          thread.titleFallback?.trim() ||
+          `Thread ${thread.id.slice(0, 8)}`,
+        depth,
+      };
+      added += 1;
+    }
+  }
+  const key = JSON.stringify(rows);
+  if (key === lastPreviewKey) return;
+  lastPreviewKey = key;
+  (window as PreviewWindow).__bbSidebarTrimPreviewRows = rows;
+  window.dispatchEvent(new Event(PREVIEW_EVENT));
+}
+
 export function clearHideStylesheet(): void {
   lastHideKey = "";
   lastStaticKey = "";
@@ -962,4 +1000,10 @@ export function clearHideStylesheet(): void {
   document.getElementById(ENTER_STYLE_ID)?.remove();
   document.getElementById(ROWS_STYLE_ID)?.remove();
   document.getElementById(STATIC_STYLE_ID)?.remove();
+  lastPreviewKey = "";
+  const scope = window as PreviewWindow;
+  if (scope.__bbSidebarTrimPreviewRows !== undefined) {
+    delete scope.__bbSidebarTrimPreviewRows;
+    window.dispatchEvent(new Event(PREVIEW_EVENT));
+  }
 }

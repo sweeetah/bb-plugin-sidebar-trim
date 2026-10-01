@@ -29,6 +29,7 @@ import {
 } from "./lib/dom";
 import {
   clearExpandButtons,
+  countExpandButtons,
   expandFingerprint,
   mountExpandDelegation,
   syncExpandButtons,
@@ -41,6 +42,7 @@ import {
   clearHideStylesheet,
   hiddenIdsFromDecision,
   managedIdsFromDecision,
+  publishMobilePreviewRows,
 } from "./lib/stylesheet";
 import {
   computeTrimDecision,
@@ -74,7 +76,15 @@ function SidebarTrimOverlay() {
   const expandedRef = useRef(expandedGroups);
   expandedRef.current = expandedGroups;
   const toggleRef = useRef<(key: TrimGroupKey) => void>(() => {});
+  /**
+   * Assigned during render, called from the mount effect's pointer listener —
+   * same shape as `toggleRef`, and declared up here so the listener that uses
+   * it does not read past its own declaration.
+   */
+  const integrityRef = useRef<() => void>(() => {});
   const lastButtonFingerprint = useRef("");
+  /** `${fingerprint}|${live button count}` of the last integrity re-sync. */
+  const lastIntegrity = useRef("");
   /**
    * Which group a tap just opened, so the rows effect can give that group — and
    * only that group, and only once — a mount entrance.
@@ -198,15 +208,46 @@ function SidebarTrimOverlay() {
     });
     scrollGateRef.current = gate;
 
-    const root = findSidebarRoot();
-    const unbindClick = root
-      ? mountExpandDelegation(root, (key) => toggleRef.current(key))
-      : () => {};
+    // No root argument on purpose: the listener lives on `document`, which
+    // outlives every sidebar element BB builds. See mountExpandDelegation.
+    const unbindClick = mountExpandDelegation((key) => toggleRef.current(key));
+
+    /**
+     * Second integrity trigger: the pointer entering the sidebar.
+     *
+     * The render-time pass covers everything the host does *while* the overlay
+     * is also re-rendering, which is the common case — host and overlay read
+     * the same thread data, so whatever re-render dropped our chevrons almost
+     * always re-renders us too. It cannot cover a page that has gone quiet:
+     * evict the buttons with no data change behind it and nothing schedules a
+     * look. Measured: buttons removed by hand stayed gone through six seconds
+     * of idle.
+     *
+     * Hover is the right moment to care, because these chevrons live in BB's
+     * hover-actions cluster and are invisible until the pointer is over the
+     * row anyway. So the check runs when the pointer is inside the sidebar,
+     * throttled to twice a second: no observer, no polling, no DOM churn, and
+     * healed before the user could have aimed at a button. On the common path
+     * it is one `closest()` plus one `querySelectorAll` twice a second, and
+     * only while the pointer is actually in the sidebar.
+     */
+    let lastProbe = 0;
+    const onPointerOver = (event: Event) => {
+      const now = Date.now();
+      if (now - lastProbe < 500) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (!target.closest('[data-sidebar="sidebar"]')) return;
+      lastProbe = now;
+      integrityRef.current();
+    };
+    document.addEventListener("pointerover", onPointerOver, true);
 
     return () => {
       gate.dispose();
       scrollGateRef.current = null;
       unbindClick();
+      document.removeEventListener("pointerover", onPointerOver, true);
       clearHideStylesheet();
       const current = findSidebarRoot();
       if (current) clearExpandButtons(current);
@@ -220,6 +261,7 @@ function SidebarTrimOverlay() {
     // froze the drawer for ~5 s; the compact shape measures 30 ms.
     const gate = scrollGateRef.current;
     const apply = () => {
+      publishMobilePreviewRows(threads, decision.visibleIds, compact);
       if (status !== "ready") {
         clearHideStylesheet();
         return;
@@ -258,7 +300,31 @@ function SidebarTrimOverlay() {
     };
     if (gate) gate.run("rows", apply);
     else apply();
-  }, [compact, decision.threadGroup, hiddenIds, managedIds, status]);
+  }, [compact, decision.threadGroup, decision.visibleIds, hiddenIds, managedIds, status, threads]);
+
+  /**
+   * Re-injects the chevrons into whatever the sidebar root is *now*. Held in a
+   * ref so the state-driven effect and the integrity pass below run the same
+   * code against the same current values.
+   */
+  const applyButtonsRef = useRef<() => void>(() => {});
+  applyButtonsRef.current = () => {
+    const root = findSidebarRoot();
+    if (!root) return;
+    syncExpandButtons({
+      root,
+      expandableGroups: decision.expandableGroups,
+      expandedGroups: expandedRef.current,
+    });
+    lastButtonFingerprint.current = buttonFingerprint;
+    lastIntegrity.current = `${buttonFingerprint}|${countExpandButtons()}`;
+  };
+
+  const runButtonSync = () => {
+    const gate = scrollGateRef.current;
+    if (gate) gate.run("buttons", () => applyButtonsRef.current());
+    else applyButtonsRef.current();
+  };
 
   useEffect(() => {
     // Expand/collapse chevrons run on mobile too — that is how a trimmed group
@@ -268,35 +334,53 @@ function SidebarTrimOverlay() {
       const root = findSidebarRoot();
       if (root) clearExpandButtons(root);
       lastButtonFingerprint.current = "";
+      lastIntegrity.current = "";
       return;
     }
     // A matching fingerprint is not proof the buttons survived: closing and
     // reopening the mobile drawer unmounts them while every input to the
     // fingerprint stays identical. Re-sync unless they are really still there.
-    const mounted = findSidebarRoot()?.querySelectorAll(
-      "button[data-sidebar-trim-expand]",
-    ).length;
     if (
       buttonFingerprint === lastButtonFingerprint.current &&
-      mounted === decision.expandableGroups.size
+      countExpandButtons() === decision.expandableGroups.size
     ) {
       return;
     }
-
-    const gate = scrollGateRef.current;
-    const apply = () => {
-      const root = findSidebarRoot();
-      if (!root) return;
-      syncExpandButtons({
-        root,
-        expandableGroups: decision.expandableGroups,
-        expandedGroups: expandedRef.current,
-      });
-      lastButtonFingerprint.current = buttonFingerprint;
-    };
-    if (gate) gate.run("buttons", apply);
-    else apply();
+    runButtonSync();
   }, [compact, buttonFingerprint, decision.expandableGroups, status]);
+
+  /**
+   * Integrity pass — deliberately without a dependency array, so it runs after
+   * every render of this overlay.
+   *
+   * The effect above only looks when one of its inputs changes. That is the
+   * right trigger for "the trim decision moved" and the wrong one for "the
+   * host threw our buttons away", which can happen with every input identical:
+   * BB replaces the sidebar element, or re-creates a section header, and the
+   * chevrons go with it while the fingerprint sits there looking satisfied.
+   * 0.43.4 made that likelier, not less likely — the thread list is now a
+   * lazily-loaded plugin, so the subtree it lives in is remounted in more
+   * situations than when it shipped inside the renderer bundle.
+   *
+   * Cost is one `querySelectorAll` on an attribute selector per render, and it
+   * short-circuits on the common path. It re-syncs at most once per distinct
+   * (fingerprint, live count) pair, so a mismatch that cannot be healed — a
+   * group whose actions host has genuinely gone — settles instead of
+   * re-injecting on a loop.
+   */
+  integrityRef.current = () => {
+    if (status !== "ready") return;
+    const mounted = countExpandButtons();
+    if (mounted === decision.expandableGroups.size) return;
+    const signature = `${buttonFingerprint}|${mounted}`;
+    if (signature === lastIntegrity.current) return;
+    lastIntegrity.current = signature;
+    runButtonSync();
+  };
+
+  useEffect(() => {
+    integrityRef.current();
+  });
 
   return null;
 }
