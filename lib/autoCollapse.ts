@@ -65,6 +65,16 @@ function readSidebarOpen(trigger: HTMLElement | null): boolean | null {
   return null;
 }
 
+/** BB timeline rows / message columns — where streamed chat output mutates. */
+const TRANSCRIPT = "[data-timeline-row-id], [data-message-column]";
+
+function isTranscriptRecord(record: MutationRecord): boolean {
+  const target = record.target;
+  const element =
+    target instanceof Element ? target : (target.parentElement ?? null);
+  return element?.closest(TRANSCRIPT) != null;
+}
+
 export interface AutoCollapseController {
   /** Settings can flip this at runtime without remounting the observer. */
   setEnabled(enabled: boolean): void;
@@ -162,7 +172,14 @@ export function mountAutoCollapse(
     });
   };
 
-  const observer = new MutationObserver(schedule);
+  // Both toggles live in app chrome (shelf / header), never inside the chat
+  // transcript, so a streamed token there can't change what sync() reads. The
+  // root stays `body` because the two triggers sit in different subtrees.
+  const observer = new MutationObserver((records) => {
+    if (frame || disposed) return;
+    if (records.every(isTranscriptRecord)) return;
+    schedule();
+  });
   observer.observe(document.body, {
     subtree: true,
     childList: true,
