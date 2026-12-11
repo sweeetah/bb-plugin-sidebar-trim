@@ -75,6 +75,55 @@ function isTranscriptRecord(record: MutationRecord): boolean {
   return element?.closest(TRANSCRIPT) != null;
 }
 
+const PANEL_CONTROLS = `${SIDEBAR_TRIGGER}, ${RIGHT_PANEL_OPEN}, ${RIGHT_PANEL_CLOSED}`;
+
+function isRightPanelLabel(label: string | null): boolean {
+  return (
+    label?.startsWith("Hide right panel") === true ||
+    label?.startsWith("Show right panel") === true
+  );
+}
+
+/** Inspect only the changed subtree; unrelated UI updates need no layout read. */
+function affectsPanelControls(record: MutationRecord): boolean {
+  if (record.type === "attributes") {
+    const target = record.target;
+    if (!(target instanceof Element)) return false;
+    // Thread pages keep both right-panel buttons mounted and only swap which
+    // one is live: closing flips the open button's `aria-expanded` + `inert`
+    // with no label change. Missing that left the sidebar collapsed for good.
+    if (record.attributeName === "aria-expanded") {
+      return (
+        target.matches(SIDEBAR_TRIGGER) ||
+        isRightPanelLabel(target.getAttribute("aria-label"))
+      );
+    }
+    if (record.attributeName === "inert") {
+      return (
+        target.matches(RIGHT_PANEL_OPEN) ||
+        target.matches(RIGHT_PANEL_CLOSED) ||
+        target.querySelector(`${RIGHT_PANEL_OPEN}, ${RIGHT_PANEL_CLOSED}`) !== null
+      );
+    }
+    return (
+      record.attributeName === "aria-label" &&
+      (isRightPanelLabel(target.getAttribute("aria-label")) ||
+        isRightPanelLabel(record.oldValue))
+    );
+  }
+
+  if (isTranscriptRecord(record)) return false;
+  // Removed nodes remain inspectable, including a removed ancestor that
+  // contains a trigger. Do not query the mutation target (often the whole app).
+  const containsControl = (node: Node) =>
+    node instanceof Element &&
+    (node.matches(PANEL_CONTROLS) || node.querySelector(PANEL_CONTROLS) !== null);
+  return (
+    Array.from(record.addedNodes).some(containsControl) ||
+    Array.from(record.removedNodes).some(containsControl)
+  );
+}
+
 export interface AutoCollapseController {
   /** Settings can flip this at runtime without remounting the observer. */
   setEnabled(enabled: boolean): void;
@@ -172,19 +221,19 @@ export function mountAutoCollapse(
     });
   };
 
-  // Both toggles live in app chrome (shelf / header), never inside the chat
-  // transcript, so a streamed token there can't change what sync() reads. The
-  // root stays `body` because the two triggers sit in different subtrees.
+  // The root stays `body` because the two controls sit in different subtrees.
+  // Only control changes/remounts can affect their state; most app mutations
+  // should never reach the global queries and visibility reads in sync().
   const observer = new MutationObserver((records) => {
     if (frame || disposed) return;
-    if (records.every(isTranscriptRecord)) return;
-    schedule();
+    if (records.some(affectsPanelControls)) schedule();
   });
   observer.observe(document.body, {
     subtree: true,
     childList: true,
     attributes: true,
-    attributeFilter: ["aria-label", "aria-expanded"],
+    attributeFilter: ["aria-label", "aria-expanded", "inert"],
+    attributeOldValue: true,
   });
   compact.addEventListener("change", schedule);
   schedule();

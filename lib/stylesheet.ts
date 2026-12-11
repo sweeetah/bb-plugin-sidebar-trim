@@ -1,5 +1,6 @@
 import type { PluginSidebarThread } from "@get-bb/plugin-sdk/app";
 import { HOVER_ROW } from "./dom";
+import { clearSidebarMarkers, syncSidebarMarkers } from "./sidebarMarkers";
 import { motion, prefersReducedMotion, staggerMs } from "./motion";
 import type { TrimDecision } from "./trim";
 
@@ -353,19 +354,6 @@ function cssString(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
-function windowedPlaceholderRule(hiddenIds: readonly string[]): string {
-  if (hiddenIds.length === 0) return "";
-  const selector = hiddenIds
-    .map((id) => `[${WINDOWED_NAV_ATTR}^="${cssString(id)}:"]`)
-    .join(",");
-  // One rule, many selectors — deliberately not one rule per id. The sheet is
-  // rewritten on every toggle and already carries two rules per managed row;
-  // adding a third would have taken it from 452 lines to 622 for no benefit,
-  // since every placeholder wants the identical declaration block.
-  return (
-    `${selector}{display:none!important}`
-  );
-}
 
 function wrapperSelectors(escapedId: string): {
   own: string;
@@ -412,202 +400,44 @@ function wrapperSelectors(escapedId: string): {
  * animatable in the after-change style, so 0 -> BB's number eases instead of
  * snapping, and the plugin never has to know what that number is.
  */
-/**
- * ---------------------------------------------------------------------------
- * The compact (mobile) sheet — a different shape, for a measured reason
- * ---------------------------------------------------------------------------
- * The desktop sheet below emits one or two rules PER MANAGED ROW, each with a
- * full transition shorthand. Measured on this machine that is 206 KB and 662
- * `:has()` selectors — while BB's virtualizer keeps only ~13 thread anchors in
- * the DOM at a time. On a phone that combination froze the drawer for ~5 s.
- *
- * Two things make this variant cheap, both measured in iPhone WebKit:
- *
- * 1. ONE rule per concern, with a joined selector list, and only for HIDDEN
- *    ids. Visible rows need no rule at all once there is no reveal transition
- *    to declare. 206 KB -> ~20 KB. The `:has()` argument also gets a child
- *    combinator (`> [data-sidebar-thread-id]`), so matching is a direct-child
- *    check instead of a descendant search.
- *
- * 2. Placeholders are `display:none`, NOT `height:0`. This is the important
- *    one. BB windows the list with an IntersectionObserver over a 240px band.
- *    Zero-height placeholders still generate boxes, so ~150 of them stack at
- *    the same y and ALL intersect that band at once — the virtualizer gives up
- *    and realizes the lot. `display:none` generates no box, so a hidden row is
- *    never observed and never realized. Measured over an identical scroll:
- *
- *      placeholder rule   max realized   worst frame
- *      (none)                     56         31 ms
- *      height:0                   63         65 ms
- *      display:none               20         30 ms
- *
- *    Note this is `display:none` on the PLACEHOLDER, which has no content —
- *    not on a realized row, which is what blanked the list on iOS in 0f3edb5.
- *
- * Placeholders still snap rather than animate, on every path. An empty
- * off-screen box has nothing to show while it moves, and animating a box the
- * virtualiser is actively measuring only invites it to re-measure
- * mid-transition.
- *
- * ---------------------------------------------------------------------------
- * Getting motion back without paying for it a second time
- * ---------------------------------------------------------------------------
- * The three constraints above (one rule per concern, hidden-ids-only,
- * `display:none` placeholders) are unchanged and still explain why this
- * cannot look like `buildRowRules` with smaller numbers. An earlier version
- * of this function tried to keep "hidden-ids-only" literally true even for
- * the reveal side, by declaring the reveal transition ONCE, unconditionally,
- * on the bare `${HOVER_ROW}` class with no value overrides — relying on the
- * CSS Transitions spec's after-change-style rule (the same mechanism behind
- * `.btn{transition:200ms} .btn:hover{transition:80ms}`) to make a row pick up
- * that transition the instant it stopped matching the hidden selector.
- *
- * Frame-by-frame measurement (sampling `getComputedStyle().maxHeight` and
- * `getBoundingClientRect().height` on every animation frame, not just before/
- * after) showed that trick only half-worked: opacity and transform genuinely
- * ramped, but max-height did not move at all. The bare-class rule declared a
- * transition but no `max-height` value, so the reveal's after-change value
- * was the browser default, `none` — and `none` is not interpolable with an
- * explicit length like the hidden rule's `0`. The browser has nothing to
- * tween between, so it snaps, silently, with no console warning. Padding the
- * bare class with an explicit `max-height:${ROW_HEIGHT_VAR}` would fix the
- * interpolation but also apply `overflow:hidden` to every row in the
- * sidebar, managed or not — verified separately (measuring real hover-action
- * button boxes) that BB intentionally sizes that cluster a couple of px
- * taller than some rows for a larger touch target, so a global
- * `overflow:hidden` would clip it on rows this plugin never trims.
- *
- * The fix keeps the "one joined-selector rule, not one per row" budget but
- * gives up the "zero ids for reveal" idea: reveal gets its own rule, scoped
- * to the ids it actually applies to. Those ids are the CURRENTLY VISIBLE
- * managed ones (`managedIds` minus `hiddenIds`) — the few rows each
- * expandable group still shows above its trim line — mirroring the shape of
- * `buildRowRules`'s own reveal branch below (same explicit
- * `max-height:${ROW_HEIGHT_VAR}` target, same property list) but joined into
- * one rule instead of one per id. This set is bounded by the expand limits
- * (a handful of rows per expandable group), not by how many threads exist,
- * so it stays cheap regardless of sidebar size — see the byte/rule numbers
- * this function's header comment reports after each change.
- *
- * Stagger is the one desktop behaviour this shape does not attempt. Desktop's
- * `nextStaggerIndex` finds each group's row-0 by resetting its counter at
- * every hidden/visible boundary while walking ALL managed ids in sidebar
- * order — hidden and visible interleaved. This function only ever sees the
- * hidden ids, flattened across every group in the sidebar at once, with no
- * visible ids in between to mark where one group's overflow block ends and
- * the next begins. A bucketed delay computed from position in that flat list
- * would hand a group's first collapsing row whatever index it happens to
- * land on globally, not "0" — a fabricated stagger, not the real one.
- * Bringing the managed-id walk back in to fix that is exactly the shape
- * decided against for the placeholder rule above, for the same reason: it
- * turns a handful of joined-selector rules back into per-row bookkeeping.
- * And the payoff would be thin regardless, because the virtualizer already
- * limits how many rows are realized (and therefore paintable) near the
- * toggle boundary to a handful — most of a big group's rows are
- * `display:none` placeholders that skip animation entirely, per the note
- * above. A stagger is choreography for a crowd; there usually isn't one
- * here. Both directions move together instead — simpler, correct, and
- * consistent with this skill's own instruction to remove decoration that
- * doesn't have room to read as an idea.
- *
- * Reduced motion keeps every property change instant on both directions, as
- * before — see `prefersReducedMotion()`.
- */
-function buildCompactRowRules(
-  managedIds: Iterable<string>,
-  hiddenIds: ReadonlySet<string>,
-): string {
+/** Sidebar CSS stays constant as the thread inventory grows. Only live DOM
+ * rows and placeholders receive markers; no per-thread relational selectors. */
+function buildSharedRowRules(compact: boolean): string {
   const reduced = prefersReducedMotion();
-  const parts: string[] = [];
-
-  if (!reduced) {
-    // Reveal, scoped to the ids it actually affects — see the header note
-    // above for why the earlier zero-id bare-class version silently failed
-    // to animate height. `visible` is bounded by each expandable group's
-    // limit (a handful of rows), not by sidebar size, so joining it into one
-    // rule stays cheap even when hiddenIds is in the hundreds.
-    const visible = [...managedIds].filter((id) => !hiddenIds.has(id));
-    if (visible.length > 0) {
-      const revealSelector = visible
-        .map((id) => `${HOVER_ROW}:has([data-sidebar-thread-id="${CSS.escape(id)}"])`)
-        .join(",");
-      parts.push(
-        `${revealSelector}{overflow:hidden;` +
-          // `!important` here is load-bearing, not decoration — see the
-          // measured note above `collapseTransition` below for why: icandy
-          // declares `transition-property`/`-duration`/`-timing-function` as
-          // plain (non-important) longhands on `.bb-sidebar-hover-actions-row`
-          // at specificity (0,4,0), which otherwise beats this rule's (0,2,0)
-          // outright and silently drops max-height/min-height/margin-block-
-          // end/transform from the element's transition list.
-          `transition:max-height ${motion.duration.revealMax}ms ${motion.ease.enter},` +
-          `min-height ${motion.duration.revealMax}ms ${motion.ease.enter},` +
-          `margin-block-end ${motion.duration.revealMax}ms ${motion.ease.enter},` +
-          `opacity ${motion.duration.revealFade}ms ${motion.ease.fade},` +
-          `transform ${motion.duration.revealShift}ms ${motion.ease.shift},` +
-          `${ICANDY_INTERACTION_TRANSITION}!important;` +
-          `max-height:${ROW_HEIGHT_VAR};opacity:1;transform:translateY(0)}`,
-      );
-    }
-  }
-
-  const hidden = [...hiddenIds];
-  if (hidden.length === 0) return parts.join("\n");
-
-  const rowSelector = hidden
-    .map((id) => `${HOVER_ROW}:has([data-sidebar-thread-id="${CSS.escape(id)}"])`)
-    .join(",");
-  // The windowed item carries BB's `space-y-*` rhythm; without this a
-  // collapsed row still leaves its margin behind. Deliberately no transition here
-  // even though the rest of this function now animates: the value in play is
-  // BB's 1-2px row-rhythm margin, which reads identically snapped or eased,
-  // and giving it a reveal-side rule would need the same managed-id walk
-  // this function avoids above, to save a difference nobody can see.
-  const wrapperSelector = hidden
-    .map((id) => wrapperSelectors(CSS.escape(id)).ownAndPrevious)
-    .join(",");
-  const placeholderSelector = hidden
-    .map((id) => `[${WINDOWED_NAV_ATTR}^="${cssString(id)}:"]`)
-    .join(",");
-  // `!important` on both branches below for the same reason as the reveal
-  // rule above: measured live in this workspace, icandy ships
-  // `:root.icandy-active .bb-sidebar-hover-actions-row(.icandy-control)`
-  // rules that set `transition-property`/`-duration`/`-timing-function` as
-  // plain longhands at specificity (0,4,0) — higher than this rule's
-  // `:has()` selector at (0,2,0) — and win the cascade for those properties
-  // outright (longhands don't merge across rules; highest specificity takes
-  // the whole list). Confirmed via `getComputedStyle(row).transitionProperty`
-  // reporting icandy's own list (background-color, color, scale, translate,
-  // opacity, filter) instead of this rule's, with max-height absent from it
-  // — so max-height/min-height/margin-block-end/transform silently never
-  // transitioned even though every value and selector here was correct.
-  // opacity happened to appear on both lists, which is why it alone still
-  // animated (on icandy's timing, not this rule's) and made the bug easy to
-  // miss from opacity-only frame sampling. icandy's own reduced-motion
-  // override uses the same `!important` pattern already, so this matches an
-  // existing convention rather than introducing a new one.
-  const collapseTransition = reduced
-    ? "transition:none!important;"
-    : `transition:max-height ${motion.duration.collapseMax}ms ${motion.ease.exit},` +
-      `min-height ${motion.duration.collapseMax}ms ${motion.ease.exit},` +
-      `margin-block-end ${motion.duration.collapseMax}ms ${motion.ease.exit},` +
-      `opacity ${motion.duration.collapseFade}ms ${motion.ease.exit},` +
-      `transform ${motion.duration.collapseShift}ms ${motion.ease.exit},` +
-      `${ICANDY_INTERACTION_TRANSITION}!important;`;
-  // Matches desktop's collapse: content leads (lifts) while the box
-  // (max-height) follows, nothing overshoots on the way out. Skipped under
-  // reduced motion — there is no settle to be honest about when the row is
-  // about to vanish in one frame.
-  const collapseLift = reduced
-    ? ""
-    : `;transform:translateY(-${motion.distance.rowLift}px)`;
-  parts.push(
-    `${rowSelector}{overflow:hidden;pointer-events:none;${collapseTransition}` +
-      `max-height:0;min-height:0;margin-block-end:0;opacity:0${collapseLift}}`,
-    `${wrapperSelector}{margin-block-end:0}`,
-    `${placeholderSelector}{display:none!important}`,
-  );
-  return parts.join("\n");
+  const managed = `${HOVER_ROW}[data-sidebar-trim-managed]`;
+  const hidden = `${managed}[data-sidebar-trim-hidden]`;
+  const item = "[data-sidebar-windowed-item]";
+  const paths = [
+    `> ${hidden}`,
+    `> .relative.space-y-0\\.5 > ${hidden}`,
+  ];
+  const wrappers = paths.flatMap((path) => [
+    `${item}:has(${path})`,
+    `${item}:has(+ ${item} ${path})`,
+  ]).join(",");
+  const managedWrappers = [`${item}:has(> ${managed})`,
+    `${item}:has(> .relative.space-y-0\\.5 > ${managed})`].join(",");
+  const wrapperTransition = (duration: number, ease: string) =>
+    reduced ? "transition:none;" :
+      `transition:margin-block-end ${duration}ms ${ease} var(--bb-trim-margin-delay,0ms);`;
+  const delay = compact ? "" : " var(--bb-trim-delay,0ms)";
+  const transition = (max: number, fade: number, shift: number, ease: string) =>
+    reduced ? "transition:none!important;" :
+      `transition:max-height ${max}ms ${ease}${delay},min-height ${max}ms ${ease}${delay},` +
+      `margin-block-end ${max}ms ${ease}${delay},opacity ${fade}ms ${motion.ease.fade}${delay},` +
+      `transform ${shift}ms ${motion.ease.shift}${delay},${ICANDY_INTERACTION_TRANSITION}!important;`;
+  return [
+    `${managed}{overflow:hidden;` +
+      transition(motion.duration.revealMax, motion.duration.revealFade, motion.duration.revealShift, motion.ease.enter) +
+      `max-height:${ROW_HEIGHT_VAR};opacity:1;transform:translateY(0)}`,
+    `${hidden}{${reduced && !compact ? "display:none!important;" : ""}overflow:hidden;pointer-events:none;` +
+      transition(motion.duration.collapseMax, motion.duration.collapseFade, motion.duration.collapseShift, motion.ease.exit) +
+      `max-height:0;min-height:0;margin-block-end:0;opacity:0` +
+      (reduced ? "" : `;transform:translateY(-${motion.distance.rowLift}px)`) + "}",
+    ...(compact ? [] : [`${managedWrappers}{${wrapperTransition(motion.duration.revealMax, motion.ease.enter)}}`]),
+    `${wrappers}{${compact ? "" : wrapperTransition(motion.duration.collapseMax, motion.ease.exit)}margin-block-end:0}`,
+    `[data-sidebar-trim-placeholder-hidden]{display:none!important}`,
+  ].join("\n");
 }
 
 /**
@@ -798,121 +628,6 @@ export function applyRowEntranceStylesheet(
   enterHardTimer = window.setTimeout(disarmRowEntrance, motion.revealWindow.max);
 }
 
-function buildRowRules(
-  managedIds: Iterable<string>,
-  hiddenIds: ReadonlySet<string>,
-  compact: boolean,
-): string {
-  const parts: string[] = [];
-  /** Ids whose windowed placeholder must give up its reserved height too. */
-  const hiddenPlaceholders: string[] = [];
-  const reduced = prefersReducedMotion();
-  const managed = new Set(managedIds);
-  const run: { lastHidden: boolean | null; index: number } = {
-    lastHidden: null,
-    index: 0,
-  };
-  for (const id of managed) {
-    const escaped = CSS.escape(id);
-    const selector = `${HOVER_ROW}:has([data-sidebar-thread-id="${escaped}"])`;
-    const wrapper = wrapperSelectors(escaped);
-    const hidden = hiddenIds.has(id);
-    if (hidden) hiddenPlaceholders.push(id);
-    const stagger = reduced
-      ? 0
-      : staggerMs(
-          nextStaggerIndex(hidden, run),
-          hidden ? motion.stagger.collapseCap : motion.stagger.revealCap,
-          hidden
-            ? motion.stagger.collapseFalloff
-            : motion.stagger.revealFalloff,
-        );
-    if (reduced) {
-      // Reduced motion snaps rather than animates. On desktop that is a plain
-      // `display:none`. In the mobile drawer it is not: `display:none` on
-      // windowed sidebar rows is exactly what blanked the list on iOS
-      // WKWebView (see commit 0f3edb5), so compact collapses the row to zero
-      // height instead and leaves it in the layout tree.
-      if (!hidden) continue;
-      parts.push(
-        compact
-          ? `${selector}{overflow:hidden;pointer-events:none;transition:none;` +
-              `max-height:0;min-height:0;margin-block-end:0;opacity:0}`
-          : `${selector}{display:none!important}`,
-      );
-      // The wrapper's rhythm has to go on this path too. `display:none` on the
-      // row removes the row from layout, but the margin lives two levels above
-      // it and is untouched — so without this, reduced motion keeps the exact
-      // blank gaps (and the floating indent hairline) this fix is about.
-      parts.push(`${wrapper.ownAndPrevious}{margin-block-end:0}`);
-      continue;
-    }
-    // Delays ride inside each shorthand entry rather than in a separate
-    // `transition-delay` list: ICANDY_INTERACTION_TRANSITION is a custom
-    // property that expands to an unknown number of comma-separated entries,
-    // so a positional delay list could not be kept aligned with it.
-    const d = stagger > 0 ? ` ${stagger}ms` : "";
-    if (hidden) {
-      // Collapse: content leads, box follows (transform shorter than
-      // max-height), opacity is gone first. Nothing overshoots on the way out
-      // — an exit that bounces is an exit that argues.
-      parts.push(
-        `${selector}{overflow:hidden;pointer-events:none;` +
-          `transition:max-height ${motion.duration.collapseMax}ms ${motion.ease.exit}${d},` +
-          `min-height ${motion.duration.collapseMax}ms ${motion.ease.exit}${d},` +
-          `margin-block-end ${motion.duration.collapseMax}ms ${motion.ease.exit}${d},` +
-          `opacity ${motion.duration.collapseFade}ms ${motion.ease.exit}${d},` +
-          `transform ${motion.duration.collapseShift}ms ${motion.ease.exit}${d},` +
-          `${ICANDY_INTERACTION_TRANSITION};` +
-          `max-height:0;min-height:0;margin-block-end:0;opacity:0;` +
-          `transform:translateY(-${motion.distance.rowLift}px)}`,
-      );
-      // The wrapper margin rides the *box's* clock — same duration, ease and
-      // stagger as the row's max-height, because the margin is the row's own
-      // footprint just as much as its height is. Collapsing them together is
-      // what lets the next project header ease up in one continuous move
-      // instead of taking a 2px step the instant the rule lands.
-      parts.push(
-        `${wrapper.ownAndPrevious}{` +
-          `transition:margin-block-end ${motion.duration.collapseMax}ms ${motion.ease.exit}${d};` +
-          `margin-block-end:0}`,
-      );
-    } else {
-      // Reveal: box leads, content settles a beat later (revealShift >
-      // revealMax), opacity finishes earliest of the three. The 0.97 scale
-      // that used to ride along is gone — on a 28px text row it was 0.8px of
-      // vertical change nobody could see and 3% of horizontal type squeeze
-      // everybody could, which read as a shimmer rather than as weight.
-      parts.push(
-        `${selector}{overflow:hidden;` +
-          `transition:max-height ${motion.duration.revealMax}ms ${motion.ease.enter}${d},` +
-          `min-height ${motion.duration.revealMax}ms ${motion.ease.enter}${d},` +
-          `margin-block-end ${motion.duration.revealMax}ms ${motion.ease.enter}${d},` +
-          `opacity ${motion.duration.revealFade}ms ${motion.ease.fade}${d},` +
-          `transform ${motion.duration.revealShift}ms ${motion.ease.shift}${d},` +
-          `${ICANDY_INTERACTION_TRANSITION};` +
-          `max-height:${ROW_HEIGHT_VAR};opacity:1;` +
-          `transform:translateY(0)}`,
-      );
-      // Deliberately declares a transition and NO margin value. That is the
-      // whole trick: with no declaration the wrapper falls back to whatever
-      // `space-y-*` BB is using for it — 2px in a project list, 1px in a
-      // nested child list — so the plugin never has to know, hardcode or
-      // measure that number, and a transition present in the after-change
-      // style is enough for 0 -> BB's value to animate rather than snap.
-      // (Only the wrapper's *own* selector is needed here: on the way back in
-      // there are no hidden rows left in the group, so nothing is relying on a
-      // previous sibling's margin being suppressed.)
-      parts.push(
-        `${wrapper.own}{` +
-          `transition:margin-block-end ${motion.duration.revealMax}ms ${motion.ease.enter}${d}}`,
-      );
-    }
-  }
-  const placeholders = windowedPlaceholderRule(hiddenPlaceholders);
-  if (placeholders) parts.push(placeholders);
-  return parts.join("\n");
-}
 
 let lastHideKey = "";
 let lastStaticKey = "";
@@ -945,12 +660,22 @@ export function applyHideStylesheet(
   compact: boolean,
 ): void {
   applyStaticStylesheet();
-  const key = `${[...managedIds].sort().join("\0")}|${[...hiddenIds].sort().join("\0")}|${prefersReducedMotion() ? 1 : 0}|${compact ? 1 : 0}`;
+  const delays = new Map<string, number>();
+  if (!compact && !prefersReducedMotion()) {
+    const run: { lastHidden: boolean | null; index: number } = { lastHidden: null, index: 0 };
+    for (const id of managedIds) {
+      const hidden = hiddenIds.has(id);
+      delays.set(id, staggerMs(nextStaggerIndex(hidden, run),
+        hidden ? motion.stagger.collapseCap : motion.stagger.revealCap,
+        hidden ? motion.stagger.collapseFalloff : motion.stagger.revealFalloff));
+    }
+  }
+  syncSidebarMarkers(managedIds, hiddenIds, delays);
+  // Inventory changes update markers, preserving the CSSOM and transitions.
+  const key = `${compact ? "compact" : "desktop"}|${prefersReducedMotion() ? 1 : 0}`;
   if (key === lastHideKey) return;
   lastHideKey = key;
-  ensureStyleTag(ROWS_STYLE_ID).textContent = compact
-    ? buildCompactRowRules(managedIds, hiddenIds)
-    : buildRowRules(managedIds, hiddenIds, compact);
+  ensureStyleTag(ROWS_STYLE_ID).textContent = buildSharedRowRules(compact);
 }
 
 /** Plain labels for unmounted mobile rows; the host still owns real rows. */
@@ -990,6 +715,7 @@ export function publishMobilePreviewRows(
 }
 
 export function clearHideStylesheet(): void {
+  clearSidebarMarkers();
   lastHideKey = "";
   lastStaticKey = "";
   // Before the tags go: `disarmRowEntrance` also drops the document-level

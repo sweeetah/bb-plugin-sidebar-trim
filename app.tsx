@@ -243,7 +243,34 @@ function SidebarTrimOverlay() {
     };
     document.addEventListener("pointerover", onPointerOver, true);
 
+    // BB can replace a header after the overlay's render pass. Mobile has
+    // no hover to repair its lost controls, so reconcile structural header
+    // changes once per frame. Marker/class/text churn never schedules this.
+    let headerFrame = 0;
+    const headerSelector = "[data-sidebar-trailing-controls]";
+    const removedControl = "[data-sidebar-trim-expand]";
+    const has = (node: Node, selector: string) => node instanceof Element &&
+      (node.matches(selector) || node.querySelector(selector) !== null);
+    const headerObserver = new MutationObserver((records) => {
+      const changed = records.some((record) => {
+        const target = record.target;
+        if (target instanceof Element && target.closest('[data-timeline-row-id], [data-message-column]')) return false;
+        return Array.from(record.addedNodes).some((node) => has(node, headerSelector)) ||
+          Array.from(record.removedNodes).some((node) => has(node, removedControl));
+      });
+      if (!changed || headerFrame) return;
+      headerFrame = requestAnimationFrame(() => {
+        headerFrame = 0;
+        // A different header DOM invalidates a prior failed repair signature.
+        lastIntegrity.current = "";
+        integrityRef.current();
+      });
+    });
+    headerObserver.observe(document.body, { childList: true, subtree: true });
+
     return () => {
+      headerObserver.disconnect();
+      if (headerFrame) cancelAnimationFrame(headerFrame);
       gate.dispose();
       scrollGateRef.current = null;
       unbindClick();
@@ -256,7 +283,7 @@ function SidebarTrimOverlay() {
   }, []);
 
   useEffect(() => {
-    // Mobile keeps trimming, but on the compact sheet — see buildCompactRowRules.
+    // Mobile keeps trimming with shared row markers.
     // The desktop sheet's per-row `:has()` rules plus zero-height placeholders
     // froze the drawer for ~5 s; the compact shape measures 30 ms.
     const gate = scrollGateRef.current;
